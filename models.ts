@@ -22,7 +22,7 @@ import {
 	listRatesFromCents,
 	type ServiceTier,
 } from "./pricing";
-import { tierModelId, tierModelName, tiersFor, TIERS } from "./tiers";
+import { tierModelId, tierModelName, tiersFor } from "./tiers";
 // The tier lives on the model entry, but the wire id must stay the catalog id.
 import { tierWireParams } from "./wire";
 // Complete reasoning_effort map — see ./thinking.ts (xhigh/max are opt-in in
@@ -156,12 +156,12 @@ export function mapCatalogModelTier(
 	return tier === "default" ? model : applyOverride(model, overrides[raw.model_name]);
 }
 
-/** One catalog entry -> its default/flex/priority entries. */
+/** One catalog entry -> one entry per tier the model offers (see `tiersFromTags`). */
 export function mapCatalogModel(
 	raw: DeepInfraCatalogModel,
 	overrides: Record<string, ModelOverride> = {},
 ): Model<"openai-completions">[] {
-	return tiersFor(raw.model_name).map((tier) => mapCatalogModelTier(raw, tier, overrides));
+	return tiersFor(raw.model_name, raw.tags).map((tier) => mapCatalogModelTier(raw, tier, overrides));
 }
 
 /** A catalog entry Pi can serve: a live, non-private chat model. */
@@ -240,22 +240,22 @@ function writeCatalogCache(data: DeepInfraCatalogModel[]): void {
  * only the service-tier multiplier is applied (see ./pricing.ts).
  */
 export function fallbackModels(): Model<"openai-completions">[] {
-	const entries: Array<[string, number, number, number, number, boolean, boolean]> = [
-		// id, ctx, max, $in, $out, reasoning, vision
-		["deepseek-ai/DeepSeek-V4-Flash-0731", 1_048_576, 1_048_576, 0.09, 0.18, true, false],
-		["deepseek-ai/DeepSeek-V3-0324", 163_840, 163_840, 0.24, 0.9, false, false],
-		["deepseek-ai/DeepSeek-R1-0528", 163_840, 163_840, 0.5, 2.15, true, false],
-		["Qwen/Qwen3-235B-A22B-Thinking-2507", 262_144, 262_144, 0.23, 2.3, true, false],
-		["Qwen/Qwen2.5-72B-Instruct", 32_768, 32_768, 0.36, 0.4, false, false],
-		["meta-llama/Llama-3.3-70B-Instruct", 131_072, 131_072, 0.2, 0.32, false, false],
-		["meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8", 1_048_576, 1_048_576, 0.2, 0.8, false, true],
-		["google/gemma-3-27b-it", 131_072, 131_072, 0.08, 0.16, false, true],
-		["mistralai/Mistral-Small-3.2-24B-Instruct-2506", 131_072, 131_072, 0.075, 0.2, false, false],
-		["google/gemini-3.1-pro", 1_000_000, 1_000_000, 2.0, 12.0, true, true],
+	// id, ctx, max, $in, $out, reasoning, vision, tier tags the catalog publishes
+	const entries: Array<[string, number, number, number, number, boolean, boolean, string[]]> = [
+		["deepseek-ai/DeepSeek-V4-Flash-0731", 1_048_576, 1_048_576, 0.09, 0.18, true, false, ["flex", "priority"]],
+		["deepseek-ai/DeepSeek-V3-0324", 163_840, 163_840, 0.24, 0.9, false, false, ["flex", "priority"]],
+		["deepseek-ai/DeepSeek-R1-0528", 163_840, 163_840, 0.5, 2.15, true, false, ["flex"]],
+		["Qwen/Qwen3-235B-A22B-Thinking-2507", 262_144, 262_144, 0.23, 2.3, true, false, ["flex", "priority"]],
+		["Qwen/Qwen2.5-72B-Instruct", 32_768, 32_768, 0.36, 0.4, false, false, ["flex"]],
+		["meta-llama/Llama-3.3-70B-Instruct", 131_072, 131_072, 0.2, 0.32, false, false, []],
+		["meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8", 1_048_576, 1_048_576, 0.2, 0.8, false, true, ["flex", "priority"]],
+		["google/gemma-3-27b-it", 131_072, 131_072, 0.08, 0.16, false, true, ["flex", "priority"]],
+		["mistralai/Mistral-Small-3.2-24B-Instruct-2506", 131_072, 131_072, 0.075, 0.2, false, false, ["flex", "priority"]],
+		["google/gemini-3.1-pro", 1_000_000, 1_000_000, 2.0, 12.0, true, true, []],
 	];
 
-	return entries.flatMap(([id, contextWindow, maxTokens, input, output, reasoning, vision]) =>
-		TIERS.map((tier) => ({
+	return entries.flatMap(([id, contextWindow, maxTokens, input, output, reasoning, vision, tierTags]) =>
+		tiersFor(id, tierTags).map((tier) => ({
 			id: tierModelId(id, tier),
 			name: tierModelName(displayName(id), tier),
 			api: "openai-completions" as const,
@@ -264,7 +264,7 @@ export function fallbackModels(): Model<"openai-completions">[] {
 			reasoning,
 			thinkingLevelMap: reasoning ? THINKING_LEVEL_MAP : undefined,
 			input: vision ? (["text", "image"] as const) : (["text"] as const),
-			cost: effectiveRates({ input, output, cacheRead: input }, undefined, tier),
+			cost: effectiveRates({ input, output, cacheRead: input }, undefined, tier, catalogTierMultiplier(undefined, tier)),
 			contextWindow,
 			maxTokens,
 			compat: DEEPINFRA_COMPAT,
