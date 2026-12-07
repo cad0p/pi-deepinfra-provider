@@ -49,6 +49,64 @@ export interface EffectiveRates {
 
 const round4 = (n: number) => Math.round(n * 10_000) / 10_000;
 
+/** The catalog's per-tier price multipliers (`rate_per_service_tier_*`).
+ * A model that does not offer a tier simply omits the field. */
+export interface TierRatePricing {
+	rate_per_service_tier_flex?: number | null;
+	rate_per_service_tier_priority?: number | null;
+}
+
+/**
+ * A catalog entry's prices, in the catalog's own units: cents per token for the
+ * input/output rates and a fraction of the input rate for cached input.
+ */
+export interface CatalogPricing extends TierRatePricing {
+	cents_per_input_token?: number | null;
+	cents_per_output_token?: number | null;
+	rate_per_input_token_cached?: number | null;
+	discount?: number | null;
+}
+
+const centsPerMillion = (cents: number | null | undefined) =>
+	(typeof cents === "number" && Number.isFinite(cents) ? cents : 0) * 10_000;
+
+/**
+ * Catalog prices (cents per token) as the $ per 1M tokens `effectiveRates` takes.
+ * Cached input is published as a fraction of the input rate; a model without a
+ * cache discount bills cached tokens at the input rate.
+ */
+export function listRatesFromCents(pricing: CatalogPricing | null | undefined): ListRates {
+	const input = centsPerMillion(pricing?.cents_per_input_token);
+	const cached = pricing?.rate_per_input_token_cached;
+	return {
+		input,
+		output: centsPerMillion(pricing?.cents_per_output_token),
+		cacheRead: typeof cached === "number" && Number.isFinite(cached) ? input * cached : input,
+	};
+}
+
+/**
+ * Multiplier for one tier: DeepInfra's published rate when the catalog carries a
+ * usable one, otherwise this module's fallback (`SERVICE_TIERS`). A published
+ * rate wins because DeepInfra can reprice a tier without this package shipping.
+ */
+export function tierMultiplier(tier: ServiceTier, published?: number | null): number {
+	if (tier !== "default" && typeof published === "number" && Number.isFinite(published) && published > 0) {
+		return published;
+	}
+	return SERVICE_TIERS[tier];
+}
+
+/** The catalog's published multiplier for one tier, if it has one. */
+export function catalogTierMultiplier(
+	pricing: TierRatePricing | null | undefined,
+	tier: ServiceTier,
+): number | undefined {
+	if (tier === "default") return undefined;
+	const published = tier === "flex" ? pricing?.rate_per_service_tier_flex : pricing?.rate_per_service_tier_priority;
+	return typeof published === "number" ? published : undefined;
+}
+
 /**
  * List rates -> the rates DeepInfra actually bills, for one tier.
  *
@@ -61,9 +119,11 @@ export function effectiveRates(
 	list: ListRates,
 	discount: number | null | undefined,
 	tier: ServiceTier,
+	/** Tier multiplier as published by the catalog; falls back to `SERVICE_TIERS`. */
+	publishedMultiplier?: number | null,
 ): EffectiveRates {
 	const discountFactor = discount !== null && discount !== undefined && discount > 0 && discount < 1 ? 1 - discount : 1;
-	const factor = discountFactor * SERVICE_TIERS[tier];
+	const factor = discountFactor * tierMultiplier(tier, publishedMultiplier);
 	return {
 		input: round4(list.input * factor),
 		output: round4(list.output * factor),
