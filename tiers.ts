@@ -17,7 +17,7 @@
 
 import type { ServiceTier } from "./pricing.ts";
 
-/** Every tier gets a model entry, default first. */
+/** Every tier DeepInfra can offer, default first. A model offers a subset — see `tiersFromTags`. */
 export const TIERS = ["default", "flex", "priority"] as const satisfies readonly ServiceTier[];
 
 /** Suffixes that already denote a tier — never append a second one. */
@@ -38,7 +38,28 @@ export function tierModelName(name: string, tier: ServiceTier): string {
 	return tier === "default" ? name : `${name} (${tier})`;
 }
 
-/** Tiers to register for a catalog id (a pre-suffixed id stays as-is). */
-export function tiersFor(id: string): readonly ServiceTier[] {
-	return hasTierSuffix(id) ? (["default"] as const) : TIERS;
+/**
+ * Tiers a model offers, from its catalog tags.
+ *
+ * DeepInfra tags a model `flex` / `priority` only when it can actually schedule
+ * it on that tier, and answers a request for an unsupported tier at the
+ * **default** tier and price (live: `service_tier: "priority"` on an untagged
+ * model answers `service_tier: "default"`, billed 1x). So an untagged model gets
+ * the default entry only — a tier variant for it would advertise a discount the
+ * invoice never applies.
+ */
+export function tiersFromTags(tags: readonly string[] | undefined): readonly ServiceTier[] {
+	const available = new Set(tags ?? []);
+	const tiers: ServiceTier[] = ["default"];
+	if (available.has("flex")) tiers.push("flex");
+	if (available.has("priority")) tiers.push("priority");
+	return tiers;
+}
+
+/**
+ * Tiers to register for a catalog id: the tiers its tags advertise, and only the
+ * default entry for a pre-suffixed id.
+ */
+export function tiersFor(id: string, tags?: readonly string[]): readonly ServiceTier[] {
+	return hasTierSuffix(id) ? (["default"] as const) : tiersFromTags(tags);
 }

@@ -1,10 +1,11 @@
 /**
  * DeepInfra model catalog: fetch + mapping to pi Model<> objects.
  *
- * The catalog endpoint (https://api.deepinfra.com/v1/openai/models) is public
- * and returns everything we need per model: context length, max output tokens,
- * $/1M pricing (including cache_read_tokens on prompt-cache-enabled models),
- * and capability tags (chat / reasoning / vision / prompt_cache).
+ * The catalog endpoint (https://api.deepinfra.com/models/list) is public and
+ * returns everything we need per model: the context window, capability tags
+ * (reasoning / multimodal / text-generation), list pricing with the billed
+ * discount, and — unlike the OpenAI-shaped /v1/openai/models view — the service
+ * tiers each model actually offers with their own price multipliers.
  */
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -14,8 +15,14 @@ import type { Model } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import { applyOverride, type ModelOverride, parseModelsJson, pickOverrides } from "./overrides";
-import { effectiveRates, type ServiceTier } from "./pricing";
-import { tierModelId, tierModelName, tiersFor, TIERS } from "./tiers";
+import {
+	catalogTierMultiplier,
+	type CatalogPricing,
+	effectiveRates,
+	listRatesFromCents,
+	type ServiceTier,
+} from "./pricing";
+import { tierModelId, tierModelName, tiersFor } from "./tiers";
 // The tier lives on the model entry, but the wire id must stay the catalog id.
 import { tierWireParams } from "./wire";
 // Complete reasoning_effort map — see ./thinking.ts (xhigh/max are opt-in in
@@ -24,31 +31,40 @@ import { THINKING_LEVEL_MAP } from "./thinking";
 
 export const PROVIDER_ID = "deepinfra";
 export const BASE_URL = "https://api.deepinfra.com/v1/openai";
-export const CATALOG_URL = `${BASE_URL}/models`;
+export const CATALOG_URL = "https://api.deepinfra.com/models/list";
 
 /** Chat models only — embeddings, image-gen, TTS, STT, video are out of scope. */
-const CHAT_TAG = "chat";
+const CHAT_TYPE = "text-generation";
 
+/**
+ * One entry of https://api.deepinfra.com/models/list. Prices are list prices in
+ * **cents per token**, so `$ per 1M tokens = cents x 10_000`. The endpoint also
+ * lists retired models (`deprecated` / `replaced_by`) that /v1/openai/models
+ * hides, so those are filtered out below.
+ */
 export interface DeepInfraCatalogModel {
-	id: string;
-	name?: string;
-	metadata?: {
-		description?: string;
-		context_length?: number;
-		max_tokens?: number;
-		pricing?: {
-			input_tokens?: number;
-			output_tokens?: number;
-			cache_read_tokens?: number;
-		};
-		/** Fraction off list price that DeepInfra currently bills (0.51 = 51% off). */
-		discount?: number | null;
-		tags?: string[];
-	};
+	model_name: string;
+	type?: string;
+	tags?: string[];
+	/** Context window; the catalog reports one limit for context and output. */
+	max_tokens?: number | null;
+	private?: number;
+	deprecated?: string | number | null;
+	replaced_by?: string | null;
+	/** List prices in the catalog's units — see `listRatesFromCents`. */
+	pricing?: CatalogPricing | null;
 }
 
-export interface DeepInfraCatalog {
-	data: DeepInfraCatalogModel[];
+/**
+ * /models/list answers with a bare array. The OpenAI-shaped
+ * /v1/openai/models view wraps the same entries in `{ data }`; accept both so a
+ * proxy or a future shape change cannot break discovery.
+ */
+export type DeepInfraCatalog = DeepInfraCatalogModel[] | { data?: DeepInfraCatalogModel[] };
+
+/** Catalog entries from either response shape. */
+export function catalogEntries(catalog: DeepInfraCatalog): DeepInfraCatalogModel[] {
+	return Array.isArray(catalog) ? catalog : (catalog.data ?? []);
 }
 
 /**
@@ -104,26 +120,22 @@ export function mapCatalogModelTier(
 	tier: ServiceTier,
 	overrides: Record<string, ModelOverride> = {},
 ): Model<"openai-completions"> {
-	const metadata = raw.metadata ?? {};
-	const tags = metadata.tags ?? [];
-	const pricing = metadata.pricing ?? {};
+	const tags = raw.tags ?? [];
 	const reasoning = tags.includes("reasoning");
-	const hasVision = tags.includes("vision") || tags.includes("vlm");
-	const baseName = raw.name ?? displayName(raw.id);
-	// Catalog prices are LIST prices: fold in the published discount and the
-	// tier multiplier so model.cost is what DeepInfra actually bills.
+	const hasVision = tags.includes("multimodal") || tags.includes("vision") || tags.includes("vlm");
+	const baseName = displayName(raw.model_name);
+	// Catalog prices are LIST prices: fold in the published discount, the tier
+	// multiplier DeepInfra publishes for this model, and the tier itself, so
+	// model.cost is what DeepInfra actually bills.
 	const cost = effectiveRates(
-		{
-			input: pricing.input_tokens ?? 0,
-			output: pricing.output_tokens ?? 0,
-			cacheRead: pricing.cache_read_tokens ?? pricing.input_tokens ?? 0,
-		},
-		metadata.discount,
+		listRatesFromCents(raw.pricing),
+		raw.pricing?.discount,
 		tier,
+		catalogTierMultiplier(raw.pricing, tier),
 	);
 
 	const model: Model<"openai-completions"> = {
-		id: tierModelId(raw.id, tier),
+		id: tierModelId(raw.model_name, tier),
 		name: tierModelName(baseName, tier),
 		api: "openai-completions",
 		provider: PROVIDER_ID,
@@ -132,24 +144,29 @@ export function mapCatalogModelTier(
 		thinkingLevelMap: reasoning ? THINKING_LEVEL_MAP : undefined,
 		input: hasVision ? ["text", "image"] : ["text"],
 		cost,
-		contextWindow: metadata.context_length ?? 128_000,
-		maxTokens: metadata.max_tokens ?? 4096,
+		contextWindow: raw.max_tokens ?? 128_000,
+		maxTokens: raw.max_tokens ?? 4096,
 		compat: DEEPINFRA_COMPAT,
 		// The tier travels with the model entry; default sends nothing. pi assigns
 		// samplingParams last, so this also rewrites the request's `model` back to
 		// the catalog id (a suffixed id is a 404 at DeepInfra) — see ./wire.ts.
-		samplingParams: tierWireParams(raw.id, tier),
+		samplingParams: tierWireParams(raw.model_name, tier),
 	};
 	// Inherit the base id's override; pi layers the variant's own one on top.
-	return tier === "default" ? model : applyOverride(model, overrides[raw.id]);
+	return tier === "default" ? model : applyOverride(model, overrides[raw.model_name]);
 }
 
-/** One catalog entry -> its default/flex/priority entries. */
+/** One catalog entry -> one entry per tier the model offers (see `tiersFromTags`). */
 export function mapCatalogModel(
 	raw: DeepInfraCatalogModel,
 	overrides: Record<string, ModelOverride> = {},
 ): Model<"openai-completions">[] {
-	return tiersFor(raw.id).map((tier) => mapCatalogModelTier(raw, tier, overrides));
+	return tiersFor(raw.model_name, raw.tags).map((tier) => mapCatalogModelTier(raw, tier, overrides));
+}
+
+/** A catalog entry Pi can serve: a live, non-private chat model. */
+export function isChatModel(raw: DeepInfraCatalogModel): boolean {
+	return raw.type === CHAT_TYPE && !raw.private && !raw.deprecated && !raw.replaced_by && !!raw.model_name;
 }
 
 /**
@@ -168,7 +185,7 @@ export async function fetchDeepInfraModels(signal?: AbortSignal): Promise<Model<
 		throw new Error(`catalog fetch failed: HTTP ${response.status}`);
 	}
 	const catalog = (await response.json()) as DeepInfraCatalog;
-	const chat = catalog.data.filter((m) => m.metadata?.tags?.includes(CHAT_TAG));
+	const chat = catalogEntries(catalog).filter(isChatModel);
 	writeCatalogCache(chat);
 	const overrides = readModelOverrides();
 	return chat.flatMap((raw) => mapCatalogModel(raw, overrides));
@@ -223,22 +240,22 @@ function writeCatalogCache(data: DeepInfraCatalogModel[]): void {
  * only the service-tier multiplier is applied (see ./pricing.ts).
  */
 export function fallbackModels(): Model<"openai-completions">[] {
-	const entries: Array<[string, number, number, number, number, boolean, boolean]> = [
-		// id, ctx, max, $in, $out, reasoning, vision
-		["deepseek-ai/DeepSeek-V4-Flash-0731", 1_048_576, 1_048_576, 0.09, 0.18, true, false],
-		["deepseek-ai/DeepSeek-V3-0324", 163_840, 163_840, 0.24, 0.9, false, false],
-		["deepseek-ai/DeepSeek-R1-0528", 163_840, 163_840, 0.5, 2.15, true, false],
-		["Qwen/Qwen3-235B-A22B-Thinking-2507", 262_144, 262_144, 0.23, 2.3, true, false],
-		["Qwen/Qwen2.5-72B-Instruct", 32_768, 32_768, 0.36, 0.4, false, false],
-		["meta-llama/Llama-3.3-70B-Instruct", 131_072, 131_072, 0.2, 0.32, false, false],
-		["meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8", 1_048_576, 1_048_576, 0.2, 0.8, false, true],
-		["google/gemma-3-27b-it", 131_072, 131_072, 0.08, 0.16, false, true],
-		["mistralai/Mistral-Small-3.2-24B-Instruct-2506", 131_072, 131_072, 0.075, 0.2, false, false],
-		["google/gemini-3.1-pro", 1_000_000, 1_000_000, 2.0, 12.0, true, true],
+	// id, ctx, max, $in, $out, reasoning, vision, tier tags the catalog publishes
+	const entries: Array<[string, number, number, number, number, boolean, boolean, string[]]> = [
+		["deepseek-ai/DeepSeek-V4-Flash-0731", 1_048_576, 1_048_576, 0.09, 0.18, true, false, ["flex", "priority"]],
+		["deepseek-ai/DeepSeek-V3-0324", 163_840, 163_840, 0.24, 0.9, false, false, ["flex", "priority"]],
+		["deepseek-ai/DeepSeek-R1-0528", 163_840, 163_840, 0.5, 2.15, true, false, ["flex"]],
+		["Qwen/Qwen3-235B-A22B-Thinking-2507", 262_144, 262_144, 0.23, 2.3, true, false, ["flex", "priority"]],
+		["Qwen/Qwen2.5-72B-Instruct", 32_768, 32_768, 0.36, 0.4, false, false, ["flex"]],
+		["meta-llama/Llama-3.3-70B-Instruct", 131_072, 131_072, 0.2, 0.32, false, false, []],
+		["meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8", 1_048_576, 1_048_576, 0.2, 0.8, false, true, ["flex", "priority"]],
+		["google/gemma-3-27b-it", 131_072, 131_072, 0.08, 0.16, false, true, ["flex", "priority"]],
+		["mistralai/Mistral-Small-3.2-24B-Instruct-2506", 131_072, 131_072, 0.075, 0.2, false, false, ["flex", "priority"]],
+		["google/gemini-3.1-pro", 1_000_000, 1_000_000, 2.0, 12.0, true, true, []],
 	];
 
-	return entries.flatMap(([id, contextWindow, maxTokens, input, output, reasoning, vision]) =>
-		TIERS.map((tier) => ({
+	return entries.flatMap(([id, contextWindow, maxTokens, input, output, reasoning, vision, tierTags]) =>
+		tiersFor(id, tierTags).map((tier) => ({
 			id: tierModelId(id, tier),
 			name: tierModelName(displayName(id), tier),
 			api: "openai-completions" as const,
@@ -247,7 +264,7 @@ export function fallbackModels(): Model<"openai-completions">[] {
 			reasoning,
 			thinkingLevelMap: reasoning ? THINKING_LEVEL_MAP : undefined,
 			input: vision ? (["text", "image"] as const) : (["text"] as const),
-			cost: effectiveRates({ input, output, cacheRead: input }, undefined, tier),
+			cost: effectiveRates({ input, output, cacheRead: input }, undefined, tier, catalogTierMultiplier(undefined, tier)),
 			contextWindow,
 			maxTokens,
 			compat: DEEPINFRA_COMPAT,
